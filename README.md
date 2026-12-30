@@ -121,16 +121,33 @@ Sampling costs about 1.2 ms per sweep over ~450 readable processes.
 ## Desktop widget
 
 Settings → **Desktop widget → Show on desktop** puts a square glass tile on
-the desktop: ring, thermometer glyph, temperature. Sizes Small/Medium/Large,
-a **Move to** submenu for the four corners and centre, **Lock position**
-(prevents dragging, on by default) and **Click opens diagnostics** (on by
-default — turn it off to make the widget pure decoration that ignores every
-mouse event).
+the desktop: ring, thermometer glyph, temperature.
+
+**Drag it wherever you want it.** The tile is draggable out of the box —
+hovering it brightens the rim and shows a move glyph, and the cursor turns
+into a hand. It can go anywhere on any display, not just the corners.
+
+- Dragging **snaps** to each screen's edges and centre lines when you come
+  within 14 pt, so "roughly in the corner" lands exactly in the corner. Hold
+  **⌥** while dragging for no snapping at all.
+- A drag is **clamped** to the screen under the cursor, so the tile can never
+  be pushed somewhere you cannot reach it.
+- Drag it onto a **second display** and it belongs to that display, including
+  for the snapping.
+- The position survives relaunch. It is stored against the display it was
+  left on, with its position as a fraction of that screen alongside, so
+  unplugging a monitor or changing resolution puts the tile in the
+  corresponding spot rather than off the edge of nowhere.
+
+Other options: sizes Small/Medium/Large/Extra large, **Opacity**
+(100/80/60/40%), a **Move to** submenu for the four corners and centre,
+**Lock in place** (freezes it where it is — off by default) and **Click opens
+diagnostics** (on by default — turn it off to make the widget pure decoration
+that ignores every mouse event).
 
 It is pinned to the desktop window level — above the wallpaper, below every
 application window. So it is there when you look at the desktop and covered
-the instant anything is in front of it. Unlock it to drag it; the position is
-remembered across launches.
+the instant anything is in front of it.
 
 Position can also be set without the menu:
 

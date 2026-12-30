@@ -21,32 +21,85 @@ final class WidgetView: NSView {
     var onClick: (() -> Void)?
     /// Finished a drag; the owner persists the new position.
     var onMoved: (() -> Void)?
-    var isDraggable = false
+    /// Asks the owner where this drag is allowed to land: it keeps the tile
+    /// on a screen and snaps it to edges and centre lines.
+    var settle: ((NSPoint, NSSize, Bool) -> NSPoint)?
 
-    private var dragAnchor: NSPoint?
+    var isDraggable = false {
+        didSet {
+            guard isDraggable != oldValue else { return }
+            needsDisplay = true
+        }
+    }
+
+    /// Where in the tile the drag began. Holding the grab point rather than
+    /// accumulating deltas means clamping at a screen edge cannot desync the
+    /// tile from the cursor — it picks the drag back up exactly.
+    private var grabOffset: NSSize?
+    private var pressedAt: NSPoint?
     private var didDrag = false
+    /// Internal rather than private so the self-test can render the hover
+    /// state offscreen — a cursor cannot be faked in a headless run.
+    var isHovered = false {
+        didSet { needsDisplay = true }
+    }
+    private var tracking: NSTrackingArea?
 
     override var isFlipped: Bool { false }
+
+    // MARK: Hover
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds,
+                                  options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        if isDraggable { NSCursor.openHand.set() }
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        NSCursor.arrow.set()
+        needsDisplay = true
+    }
 
     // Dragging is handled here rather than with isMovableByWindowBackground
     // so a click can be told apart from a drag and still open the panel.
     override func mouseDown(with event: NSEvent) {
         didDrag = false
-        dragAnchor = NSEvent.mouseLocation
+        let mouse = NSEvent.mouseLocation
+        pressedAt = mouse
+        if let window {
+            grabOffset = NSSize(width: mouse.x - window.frame.origin.x,
+                                height: mouse.y - window.frame.origin.y)
+        }
+        if isDraggable { NSCursor.closedHand.set() }
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard isDraggable, let anchor = dragAnchor, let window else { return }
+        guard isDraggable, let offset = grabOffset, let start = pressedAt,
+              let window else { return }
         let now = NSEvent.mouseLocation
-        if abs(now.x - anchor.x) > 3 || abs(now.y - anchor.y) > 3 { didDrag = true }
+        if abs(now.x - start.x) > 3 || abs(now.y - start.y) > 3 { didDrag = true }
         guard didDrag else { return }
-        window.setFrameOrigin(NSPoint(x: window.frame.origin.x + (now.x - anchor.x),
-                                      y: window.frame.origin.y + (now.y - anchor.y)))
-        dragAnchor = now
+        let proposed = NSPoint(x: now.x - offset.width, y: now.y - offset.height)
+        // Option-drag places it to the pixel, with no snapping.
+        let freeform = event.modifierFlags.contains(.option)
+        window.setFrameOrigin(settle?(proposed, window.frame.size, freeform) ?? proposed)
     }
 
     override func mouseUp(with event: NSEvent) {
-        dragAnchor = nil
+        grabOffset = nil
+        pressedAt = nil
+        if isDraggable { (isHovered ? NSCursor.openHand : NSCursor.arrow).set() }
         didDrag ? onMoved?() : onClick?()
     }
 
@@ -62,6 +115,35 @@ final class WidgetView: NSView {
         drawRing()
         drawValue()
         drawRim()
+        drawGrabHint()
+    }
+
+    /// Hovering an unlocked tile brightens the rim and shows a move glyph —
+    /// without it there is nothing on screen to say the tile can be dragged,
+    /// which is exactly how the first version read as nailed down.
+    private func drawGrabHint() {
+        guard isDraggable, isHovered else { return }
+
+        let inset = bounds.insetBy(dx: 0.75, dy: 0.75)
+        let rim = NSBezierPath(roundedRect: inset,
+                               xRadius: cornerRadius - 0.75, yRadius: cornerRadius - 0.75)
+        rim.lineWidth = 1.5
+        NSColor.white.withAlphaComponent(0.4).setStroke()
+        rim.stroke()
+
+        let config = NSImage.SymbolConfiguration(pointSize: side * 0.1, weight: .semibold)
+        guard let symbol = NSImage(systemSymbolName: "arrow.up.and.down.and.arrow.left.and.right",
+                                   accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) else { return }
+        let glyph = NSImage(size: symbol.size, flipped: false) { rect in
+            symbol.draw(in: rect)
+            NSColor.white.withAlphaComponent(0.8).set()
+            rect.fill(using: .sourceAtop)
+            return true
+        }
+        glyph.draw(in: NSRect(x: bounds.midX - symbol.size.width / 2,
+                              y: side * 0.065,
+                              width: symbol.size.width, height: symbol.size.height))
     }
 
     private func drawGlass() {
@@ -194,14 +276,49 @@ final class WidgetView: NSView {
     }
 }
 
+extension DesktopWidgetController {
+    /// Renders the tile offscreen at a given state. Used by the self-test to
+    /// prove the hover affordance actually draws.
+    func renderPNG(hovered: Bool, to path: String) -> Bool {
+        let side = panel.frame.width
+        let shot = WidgetView(frame: NSRect(x: 0, y: 0, width: side, height: side))
+        shot.reading = view.reading
+        shot.unit = view.unit
+        shot.isDraggable = true
+        shot.isHovered = hovered
+        guard let rep = shot.bitmapImageRepForCachingDisplay(in: shot.bounds) else { return false }
+        shot.cacheDisplay(in: shot.bounds, to: rep)
+        guard let data = rep.representation(using: .png, properties: [:]) else { return false }
+        return (try? data.write(to: URL(fileURLWithPath: path))) != nil
+    }
+}
+
+// MARK: - Where the tile sits
+
+/// A remembered position. The absolute origin alone is not enough: unplug a
+/// display or change its resolution and those coordinates can land nowhere,
+/// so the fraction across the screen is kept alongside it as a fallback.
+struct WidgetPlacement {
+    var displayID: Int
+    var relX: Double
+    var relY: Double
+    var originX: Double
+    var originY: Double
+}
+
 // MARK: - The window
 
 final class DesktopWidgetController {
     enum Size: Int, CaseIterable {
-        case small = 0, medium = 1, large = 2
-        var side: CGFloat { [170, 210, 250][rawValue] }
-        var title: String { ["Small", "Medium", "Large"][rawValue] }
+        case small = 0, medium = 1, large = 2, extraLarge = 3
+        var side: CGFloat { [170, 210, 250, 300][rawValue] }
+        var title: String { ["Small", "Medium", "Large", "Extra large"][rawValue] }
     }
+
+    /// How close to an edge or centre line a drag snaps, and how far the
+    /// snapped tile sits from the edge it caught.
+    private static let snapThreshold: CGFloat = 14
+    private static let edgeMargin: CGFloat = 24
 
     enum Corner: Int, CaseIterable {
         case topLeft = 0, topRight = 1, bottomLeft = 2, bottomRight = 3, centre = 4
@@ -240,6 +357,9 @@ final class DesktopWidgetController {
         effect.wantsLayer = true
         effect.addSubview(view)
         panel.contentView = effect
+        view.settle = { [weak self] proposed, size, freeform in
+            self?.settle(proposed, size: size, freeform: freeform) ?? proposed
+        }
         applySize(.medium)
     }
 
@@ -262,6 +382,14 @@ final class DesktopWidgetController {
         view.frame = NSRect(x: 0, y: 0, width: side, height: side)
         applyCornerMask(side: side)
         view.needsDisplay = true
+        // A bigger tile pinned near an edge would otherwise hang off it.
+        reclampIntoScreens()
+    }
+
+    /// 0.2–1.0. Below about 0.2 the tile is invisible and unfindable, so the
+    /// range stops short of transparent.
+    func setOpacity(_ value: Double) {
+        panel.alphaValue = CGFloat(min(max(value, 0.2), 1.0))
     }
 
     /// Locked means "cannot be dragged", not "cannot be clicked" — clicking
@@ -299,7 +427,7 @@ final class DesktopWidgetController {
         guard let screen = NSScreen.main else { return }
         let area = screen.visibleFrame
         let s = panel.frame.size
-        let m: CGFloat = 24
+        let m = Self.edgeMargin
         let origin: NSPoint
         switch corner {
         case .topLeft:     origin = NSPoint(x: area.minX + m, y: area.maxY - s.height - m)
@@ -308,17 +436,117 @@ final class DesktopWidgetController {
         case .bottomRight: origin = NSPoint(x: area.maxX - s.width - m, y: area.minY + m)
         case .centre:      origin = NSPoint(x: area.midX - s.width / 2, y: area.midY - s.height / 2)
         }
-        panel.setFrameOrigin(origin)
+        panel.setFrameOrigin(Self.clamp(origin, size: s, into: area))
     }
 
-    func restore(origin: NSPoint?) {
-        guard let origin, NSScreen.screens.contains(where: {
-            $0.visibleFrame.intersects(NSRect(origin: origin, size: panel.frame.size))
-        }) else {
-            move(to: .topRight)
+    // MARK: Dragging
+
+    /// Decides where a drag may land: snap to the edges and centre lines of
+    /// whichever screen the cursor is over, then clamp so the whole tile
+    /// stays on that screen. Clamping is what makes free placement safe —
+    /// a tile dragged off the edge would otherwise be unreachable.
+    func settle(_ proposed: NSPoint, size: NSSize, freeform: Bool) -> NSPoint {
+        let area = screenForDrag(proposed: proposed, size: size).visibleFrame
+        var p = proposed
+
+        if !freeform {
+            let m = Self.edgeMargin
+            let xs = [area.minX + m, area.maxX - size.width - m, area.midX - size.width / 2]
+            let ys = [area.minY + m, area.maxY - size.height - m, area.midY - size.height / 2]
+            if let x = xs.min(by: { abs($0 - p.x) < abs($1 - p.x) }),
+               abs(x - p.x) <= Self.snapThreshold { p.x = x }
+            if let y = ys.min(by: { abs($0 - p.y) < abs($1 - p.y) }),
+               abs(y - p.y) <= Self.snapThreshold { p.y = y }
+        }
+
+        return Self.clamp(p, size: size, into: area)
+    }
+
+    /// The bounds a drag at this point is held to — the self-test works out
+    /// what to expect from the same screen the drag itself would use.
+    func dragArea(for proposed: NSPoint, size: NSSize) -> NSRect {
+        screenForDrag(proposed: proposed, size: size).visibleFrame
+    }
+
+    /// The screen under the cursor, so dragging onto a second display hands
+    /// the tile to that display's bounds rather than the one it came from.
+    private func screenForDrag(proposed: NSPoint, size: NSSize) -> NSScreen {
+        let mouse = NSEvent.mouseLocation
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) { return screen }
+        let centre = NSPoint(x: proposed.x + size.width / 2, y: proposed.y + size.height / 2)
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(centre) }) { return screen }
+        return NSScreen.main ?? NSScreen.screens[0]
+    }
+
+    static func clamp(_ p: NSPoint, size: NSSize, into area: NSRect) -> NSPoint {
+        NSPoint(x: min(max(p.x, area.minX), max(area.minX, area.maxX - size.width)),
+                y: min(max(p.y, area.minY), max(area.minY, area.maxY - size.height)))
+    }
+
+    // MARK: Persisting the position
+
+    private static func displayID(of screen: NSScreen) -> Int {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
+            .intValue ?? 0
+    }
+
+    private func screenHoldingWidget() -> NSScreen? {
+        let centre = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+        return NSScreen.screens.first { $0.frame.contains(centre) } ?? NSScreen.main
+    }
+
+    var placement: WidgetPlacement? {
+        guard let screen = screenHoldingWidget() else { return nil }
+        let area = screen.visibleFrame
+        let o = panel.frame.origin, s = panel.frame.size
+        let spanX = max(1, area.width - s.width)
+        let spanY = max(1, area.height - s.height)
+        return WidgetPlacement(displayID: Self.displayID(of: screen),
+                               relX: Double((o.x - area.minX) / spanX),
+                               relY: Double((o.y - area.minY) / spanY),
+                               originX: Double(o.x),
+                               originY: Double(o.y))
+    }
+
+    func restore(_ placement: WidgetPlacement?) {
+        let size = panel.frame.size
+        guard let placement else { move(to: .topRight); return }
+
+        // 1. The display it was left on, if that display is still attached.
+        if let screen = NSScreen.screens.first(where: {
+            Self.displayID(of: $0) == placement.displayID
+        }) {
+            panel.setFrameOrigin(Self.place(placement, size: size, on: screen))
             return
         }
-        panel.setFrameOrigin(origin)
+        // 2. Failing that, the exact spot, if it still lands on a screen.
+        let exact = NSPoint(x: placement.originX, y: placement.originY)
+        if NSScreen.screens.contains(where: {
+            $0.visibleFrame.contains(NSRect(origin: exact, size: size))
+        }) {
+            panel.setFrameOrigin(exact)
+            return
+        }
+        // 3. The display is gone: same relative spot on the main screen.
+        panel.setFrameOrigin(
+            Self.place(placement, size: size, on: NSScreen.main ?? NSScreen.screens[0]))
+    }
+
+    private static func place(_ p: WidgetPlacement, size: NSSize, on screen: NSScreen) -> NSPoint {
+        let area = screen.visibleFrame
+        return clamp(NSPoint(x: area.minX + max(0, area.width - size.width) * CGFloat(p.relX),
+                             y: area.minY + max(0, area.height - size.height) * CGFloat(p.relY)),
+                     size: size, into: area)
+    }
+
+    /// A display was added, removed or resized. If the tile no longer sits
+    /// wholly on a screen, pull it back onto one.
+    func reclampIntoScreens() {
+        let size = panel.frame.size
+        let rect = NSRect(origin: panel.frame.origin, size: size)
+        if NSScreen.screens.contains(where: { $0.visibleFrame.contains(rect) }) { return }
+        let area = (screenHoldingWidget() ?? NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        panel.setFrameOrigin(Self.clamp(rect.origin, size: size, into: area))
     }
 
     var currentOrigin: NSPoint { panel.frame.origin }

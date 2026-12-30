@@ -27,6 +27,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         static let widgetClickable = "widgetClickable"
         static let widgetOriginX = "widgetOriginX"
         static let widgetOriginY = "widgetOriginY"
+        static let widgetDisplay = "widgetDisplay"
+        static let widgetRelX = "widgetRelX"
+        static let widgetRelY = "widgetRelY"
+        static let widgetOpacity = "widgetOpacity"
     }
 
     private enum BarStyle: Int { case iconAndTemp = 0, tempOnly = 1, iconOnly = 2 }
@@ -67,12 +71,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: Key.widgetSize); applyWidget() }
     }
+    // Unlocked by default. Locked-by-default made the tile read as fixed
+    // furniture: there is no way to discover a drag that does nothing, and
+    // the lock is only worth having once you have placed it where you want.
     private var widgetLocked: Bool {
-        get {
-            if UserDefaults.standard.object(forKey: Key.widgetLocked) == nil { return true }
-            return UserDefaults.standard.bool(forKey: Key.widgetLocked)
-        }
+        get { UserDefaults.standard.bool(forKey: Key.widgetLocked) }
         set { UserDefaults.standard.set(newValue, forKey: Key.widgetLocked); applyWidget() }
+    }
+
+    private var widgetOpacity: Double {
+        get {
+            let v = UserDefaults.standard.double(forKey: Key.widgetOpacity)
+            return v > 0 ? v : 1.0
+        }
+        set { UserDefaults.standard.set(newValue, forKey: Key.widgetOpacity); applyWidget() }
     }
 
     private var widgetClickable: Bool {
@@ -83,18 +95,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         set { UserDefaults.standard.set(newValue, forKey: Key.widgetClickable); applyWidget() }
     }
 
-    private var savedWidgetOrigin: NSPoint? {
+    private var savedPlacement: WidgetPlacement? {
         let d = UserDefaults.standard
         guard d.object(forKey: Key.widgetOriginX) != nil else { return nil }
-        return NSPoint(x: d.double(forKey: Key.widgetOriginX),
-                       y: d.double(forKey: Key.widgetOriginY))
+        return WidgetPlacement(
+            displayID: d.integer(forKey: Key.widgetDisplay),
+            // Written since the multi-display rewrite; absent for a position
+            // saved by an older build, where the absolute origin is all there is.
+            relX: d.object(forKey: Key.widgetRelX) as? Double ?? 0,
+            relY: d.object(forKey: Key.widgetRelY) as? Double ?? 0,
+            originX: d.double(forKey: Key.widgetOriginX),
+            originY: d.double(forKey: Key.widgetOriginY))
     }
 
     private func saveWidgetOrigin() {
-        guard widgetEnabled else { return }
-        let o = widget.currentOrigin
-        UserDefaults.standard.set(Double(o.x), forKey: Key.widgetOriginX)
-        UserDefaults.standard.set(Double(o.y), forKey: Key.widgetOriginY)
+        guard widgetEnabled, let p = widget.placement else { return }
+        let d = UserDefaults.standard
+        d.set(p.originX, forKey: Key.widgetOriginX)
+        d.set(p.originY, forKey: Key.widgetOriginY)
+        d.set(p.displayID, forKey: Key.widgetDisplay)
+        d.set(p.relX, forKey: Key.widgetRelX)
+        d.set(p.relY, forKey: Key.widgetRelY)
     }
 
     /// Re-applies every widget preference and shows or hides it.
@@ -102,8 +123,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         widget.applySize(widgetSize)
         widget.setLocked(widgetLocked)
         widget.setClickable(widgetClickable)
+        widget.setOpacity(widgetOpacity)
         if widgetEnabled {
-            widget.restore(origin: savedWidgetOrigin)
+            widget.restore(savedPlacement)
             widget.show()
         } else {
             widget.hide()
@@ -147,6 +169,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applyWidget()
         refreshNow()
         restartTimer()
+
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screensChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
 
         NotificationCenter.default.addObserver(
             self, selector: #selector(thermalStateChanged),
@@ -301,6 +327,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var widgetLockItem: NSMenuItem!
     private var widgetClickItem: NSMenuItem!
     private var widgetSizeItems: [NSMenuItem] = []
+    private var widgetOpacityItems: [NSMenuItem] = []
+    private var widgetDragHintItem: NSMenuItem!
 
     private func buildSettingsMenu() {
         let unitMenu = NSMenu()
@@ -372,10 +400,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         positionRoot.submenu = positionMenu
         widgetMenu.addItem(positionRoot)
 
-        widgetLockItem = NSMenuItem(title: "Lock position",
+        let opacityMenu = NSMenu()
+        for value in [1.0, 0.8, 0.6, 0.4] {
+            let item = NSMenuItem(title: "\(Int(value * 100))%",
+                                  action: #selector(selectWidgetOpacity(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = value
+            opacityMenu.addItem(item)
+            widgetOpacityItems.append(item)
+        }
+        let opacityRoot = NSMenuItem(title: "Opacity", action: nil, keyEquivalent: "")
+        opacityRoot.submenu = opacityMenu
+        widgetMenu.addItem(opacityRoot)
+
+        widgetLockItem = NSMenuItem(title: "Lock in place",
                                     action: #selector(toggleWidgetLock), keyEquivalent: "")
         widgetLockItem.target = self
         widgetMenu.addItem(widgetLockItem)
+
+        // The tile is draggable by default, which nothing on screen announces
+        // until you hover it. This line is the standing explanation.
+        widgetDragHintItem = NSMenuItem(title: "Drag the tile to move it",
+                                        action: nil, keyEquivalent: "")
+        widgetDragHintItem.isEnabled = false
+        widgetMenu.addItem(widgetDragHintItem)
 
         widgetClickItem = NSMenuItem(title: "Click opens diagnostics",
                                      action: #selector(toggleWidgetClickable), keyEquivalent: "")
@@ -424,6 +472,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for item in widgetSizeItems {
             item.state = (item.representedObject as? Int) == widgetSize.rawValue ? .on : .off
         }
+        for item in widgetOpacityItems {
+            item.state = (item.representedObject as? Double) == widgetOpacity ? .on : .off
+        }
+        widgetDragHintItem?.title = widgetLocked
+            ? "Unlock to drag the tile"
+            : "Drag the tile to move it \u{2014} \u{2325} for no snapping"
+        widgetDragHintItem?.isHidden = !widgetEnabled
     }
 
     // MARK: Actions
@@ -453,7 +508,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if widgetEnabled { refreshNow() }
     }
 
-    @objc private func toggleWidgetLock() { widgetLocked.toggle() }
+    @objc private func toggleWidgetLock() {
+        // Locking freezes wherever it is now, so bank that position first.
+        if !widgetLocked { saveWidgetOrigin() }
+        widgetLocked.toggle()
+    }
+
+    @objc private func selectWidgetOpacity(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? Double else { return }
+        widgetOpacity = value
+    }
+
+    /// A display change can strand the tile off-screen; pull it back and
+    /// re-save, so the recovery survives the next launch too.
+    @objc private func screensChanged() {
+        guard widgetEnabled else { return }
+        widget.reclampIntoScreens()
+        saveWidgetOrigin()
+    }
 
     @objc private func toggleWidgetClickable() { widgetClickable.toggle() }
 
@@ -592,6 +664,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         print("widget level          : \(widget.windowLevel) "
             + "(desktop \(desktopLevel), normal window \(normalLevel))")
         print("below app windows     : \(widget.windowLevel < normalLevel ? "yes" : "NO")")
+        print("widget draggable      : \(!widgetLocked)")
+        print("widget opacity        : \(widgetOpacity)")
+
+        // Free placement is only safe if it cannot put the tile somewhere you
+        // can no longer reach, so prove the clamp, the snap and the recovery.
+        let tile = widget.frame.size
+        let runaway = NSPoint(x: -5000, y: -5000)
+        let rescued = widget.settle(runaway, size: tile, freeform: false)
+        let landed = NSScreen.screens.contains {
+            $0.visibleFrame.contains(NSRect(origin: rescued, size: tile))
+        }
+        print("drag clamped to screen: \(landed ? "yes" : "NO") "
+            + "-> \(Int(rescued.x)),\(Int(rescued.y))")
+
+        let area = widget.dragArea(for: widget.frame.origin, size: tile)
+        let corner = NSPoint(x: area.maxX - tile.width - 24, y: area.maxY - tile.height - 24)
+        let nearMiss = NSPoint(x: corner.x + 6, y: corner.y - 5)
+        let snapped = widget.settle(nearMiss, size: tile, freeform: false)
+        let freehand = widget.settle(nearMiss, size: tile, freeform: true)
+        func same(_ a: NSPoint, _ b: NSPoint) -> Bool {
+            abs(a.x - b.x) < 0.5 && abs(a.y - b.y) < 0.5
+        }
+        print("snaps to corner       : \(same(snapped, corner) ? "yes" : "NO")")
+        print("option drag unsnapped : \(same(freehand, nearMiss) ? "yes" : "NO")")
+
+        // A position saved on a display that has since been unplugged.
+        widget.restore(WidgetPlacement(displayID: 999_999, relX: 0.5, relY: 0.5,
+                                       originX: -9000, originY: -9000))
+        let recovered = NSScreen.screens.contains { $0.visibleFrame.contains(widget.frame) }
+        print("stale display recovered: \(recovered ? "yes" : "NO") "
+            + "-> \(Int(widget.frame.origin.x)),\(Int(widget.frame.origin.y))")
+
+        if let dir = ProcessInfo.processInfo.environment["THERMO_SHOTS"] {
+            let idle = widget.renderPNG(hovered: false, to: dir + "/widget-idle.png")
+            let hover = widget.renderPNG(hovered: true, to: dir + "/widget-hover.png")
+            print("rendered tile states  : idle \(idle ? "ok" : "FAILED"), "
+                + "hover \(hover ? "ok" : "FAILED")")
+        }
 
         // Prove the popover actually presents.
         glass.show(relativeTo: button)
